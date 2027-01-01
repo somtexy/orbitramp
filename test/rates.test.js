@@ -119,11 +119,24 @@ test('failure with usable cache degrades, without cache pauses and alerts', asyn
   assert.ok(alerts.includes('rate.unavailable'));
 });
 
-test('non-NGN has no TLT fallback', async () => {
+test('non-NGN uses admin rate only, never Bybit/TLT', async () => {
+  let bybitCalled=false;
   const provider = new RateProvider({
-    adminRates: { GHS: 15 },
-    bybitFetcher: async () => { throw new Error('down'); },
+    adminRates: { GHS: 15.2, KES: 129 },
+    bybitFetcher: async () => { bybitCalled=true; throw new Error('down'); },
     tltFetcher: async () => ({ rate: 1475, source: 'tlt', currency: 'NGN' }),
   });
-  await assert.rejects(() => provider.getRate('GHS'), RateUnavailableError);
+  const ghs = await provider.getRate('GHS');
+  assert.equal(ghs.source, 'admin'); assert.equal(ghs.rate, 15.2);
+  const kes = await provider.getRate('KES');
+  assert.equal(kes.source, 'admin'); assert.equal(bybitCalled, false);
+});
+
+test('currency with no admin rate pauses instead of inventing a rate', async () => {
+  const provider = new RateProvider({ adminRates: { NGN: 1500 } });
+  await assert.rejects(() => provider.getRate('ZAR'), RateUnavailableError);
+  assert.deepEqual(provider.status().pausedCurrencies, ['ZAR']);
+  provider.setAdminRates({ ZAR: 18.1 });
+  const zar = await provider.getRate('ZAR');
+  assert.equal(zar.rate, 18.1); assert.equal(zar.source, 'admin');
 });
