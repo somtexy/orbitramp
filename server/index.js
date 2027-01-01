@@ -2,6 +2,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import {quote,transition,verifyFlutterwaveWebhook,IdempotencyStore,isStellarAddress,assertWithinLimits,ASSETS} from './core.js';
 import {RateProvider} from './rates.js';
+import {timingSafeEqualStr,verifyTotp,createSessionToken,verifySessionToken,sessionSigningKey,LoginRateLimiter} from './admin-auth.js';
 import {CURRENCIES,CURRENCY_CODES,currencyByCode} from '../shared/currencies.js';
 
 const app=express();const orders=new Map();const audit=[];const refunds=[];const idem=new IdempotencyStore();
@@ -24,13 +25,42 @@ const dailyTotalFor=(currency)=>[...orders.values()].filter(o=>o.currency===curr
 app.use((req,res,next)=>{ // CORS for the separately-hosted static frontend
   const origin=req.headers.origin;const allowed=(process.env.CORS_ORIGINS||'https://orbitramp.onrender.com,http://localhost:5173').split(',');
   if(origin&&allowed.includes(origin))res.setHeader('Access-Control-Allow-Origin',origin);
-  res.setHeader('Access-Control-Allow-Headers','Content-Type,Idempotency-Key,X-Admin-Key');
+  res.setHeader('Access-Control-Allow-Headers','Content-Type,Idempotency-Key,Authorization');
   res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');
   if(req.method==='OPTIONS')return res.sendStatus(204);next()});
 app.use('/api/webhooks/flutterwave',express.json());
 app.use(express.json({limit:'64kb'}));
 app.use((req,res,next)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');next()});
-const admin=(req,res,next)=>{if(!process.env.ADMIN_API_KEY||req.headers['x-admin-key']!==process.env.ADMIN_API_KEY)return res.status(401).json({error:'unauthorized'});next()};
+// Owner-only admin auth: POST /api/admin/login verifies ADMIN_API_KEY +
+// 6-digit TOTP (ADMIN_TOTP_SECRET, Google Authenticator) and returns a
+// short-lived session token. Every other /api/admin/* endpoint requires
+// that token (Authorization: Bearer …) — the raw key alone never works.
+// Fails closed when either env secret is unset; login is rate-limited
+// with lockout; a TOTP code can be used only once (replay protection).
+const ADMIN_SESSION_TTL_MS=Math.min(60,Math.max(5,+process.env.ADMIN_SESSION_MINUTES||15))*60*1000;
+const loginLimiter=new LoginRateLimiter({maxFailures:5,lockoutMs:15*60*1000});
+const usedTotpCounters=new Map(); // counter -> expiry ms
+const adminConfigured=()=>!!(process.env.ADMIN_API_KEY&&process.env.ADMIN_TOTP_SECRET);
+const admin=(req,res,next)=>{res.setHeader('Cache-Control','no-store');
+  const token=String(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
+  if(!adminConfigured()||!verifySessionToken(sessionSigningKey(),token))
+    return res.status(401).json({error:'unauthorized'});next()};
+app.post('/api/admin/login',(req,res)=>{res.setHeader('Cache-Control','no-store');
+  if(!adminConfigured())return res.status(503).json({error:'Owner access is not configured on the server.'});
+  const ip=String(req.headers['x-forwarded-for']||req.socket.remoteAddress||'unknown').split(',')[0].trim();
+  const lockedMs=loginLimiter.lockedForMs(ip);
+  if(lockedMs>0)return res.status(429).json({error:`Too many failed attempts. Try again in ${Math.ceil(lockedMs/60000)} minute(s).`});
+  const{key,code}=req.body||{};const now=Date.now();
+  for(const[c,exp]of usedTotpCounters)if(exp<=now)usedTotpCounters.delete(c);
+  const counter=verifyTotp(process.env.ADMIN_TOTP_SECRET,code,now);
+  const ok=timingSafeEqualStr(key,process.env.ADMIN_API_KEY)&&counter>=0&&!usedTotpCounters.has(counter);
+  if(!ok){const{lockedForMs}=loginLimiter.recordFailure(ip,now);log('admin.login_failed',{ip});
+    return res.status(lockedForMs>0?429:401).json({error:lockedForMs>0
+      ?`Too many failed attempts. Try again in ${Math.ceil(lockedForMs/60000)} minute(s).`
+      :'Invalid owner key or authenticator code.'})}
+  usedTotpCounters.set(counter,now+120000);loginLimiter.recordSuccess(ip);log('admin.login',{ip});
+  const{token,expiresAt}=createSessionToken(sessionSigningKey(),ADMIN_SESSION_TTL_MS,now);
+  res.json({token,expiresAt,sessionMinutes:ADMIN_SESSION_TTL_MS/60000})});
 const badCurrency=(res,currency)=>res.status(400).json({error:`Unsupported currency ${currency}. Supported: ${CURRENCY_CODES.join(', ')}`});
 
 app.get('/api/health',(req,res)=>res.json({ok:true,service:'orbitramp-api',mode:process.env.FLUTTERWAVE_SECRET_KEY?'live-configured':'demo',paused,assets:ASSETS,currencies:CURRENCY_CODES,pausedCurrencies:rateProvider.status().pausedCurrencies,network:process.env.STELLAR_NETWORK||'mainnet',timestamp:new Date().toISOString()}));
