@@ -15,8 +15,8 @@ for(const code of CURRENCY_CODES){const v=+process.env[`RATE_USD_${code}`];if(v>
 if(!rates.NGN)rates.NGN=1500; if(!rates.GHS)rates.GHS=15; if(!rates.KES)rates.KES=129;
 let spreadBps=process.env.SPREAD_BPS==null?200:+process.env.SPREAD_BPS;if(!(spreadBps>=0&&spreadBps<=1000))spreadBps=200; // default +2% on every currency
 const log=(type,data)=>audit.push({id:crypto.randomUUID(),type,data,at:new Date().toISOString()});
-// NGN: Bybit P2P reputable SELL ads, outlier-filtered, 75th percentile
-// (high side, not lowest/median) -> TLT high-side backup -> cache ->
+// NGN: Bybit P2P reputable SELL ads, outlier-filtered, 90th percentile of vendors who can serve a 5,000 NGN order
+// (high side, not lowest/median/single extreme) -> TLT high-side backup -> cache ->
 // pause+alert. Other currencies: admin base rate only, paused when unset.
 // Admin rate is the guardrail band for the market BASE rate; quote() then
 // adds spreadBps (default 200 = +2%) in every currency (see server/rates.js).

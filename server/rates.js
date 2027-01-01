@@ -2,19 +2,24 @@
 //
 // Priority: Bybit P2P public SELL ads (keyless, best-effort/undocumented) ->
 // TLT free API backup (NGN only) -> last good cache -> pause + alert.
-// Pricing is deliberately high-side: reputable sell ads are outlier-filtered
-// and priced at the 75th percentile of inliers (never the lowest ad and not
-// the median); the quote layer then adds the configured spread (default 2%).
+// Pricing is deliberately high-side to avoid replacement-cost losses when
+// cheaper vendors are unavailable: only reputable sell ads that can actually
+// serve the currency minimum order (NGN 5,000) are used, outliers are
+// removed, and the base is the 90th percentile of inliers (not the lowest,
+// median, or single extreme ad); quote() then adds spread (default +2%).
 // The admin rate is the final guardrail: a market rate that deviates from
 // the admin rate by more than the configured band is never used for quotes;
 // the admin rate is used instead and an alert is raised. No secrets here:
 // both sources are keyless. Never use a single ad price directly.
 
+import { currencyByCode } from '../shared/currencies.js';
+
 export const BYBIT_P2P_ENDPOINT = 'https://api2.bybit.com/fiat/otc/item/online';
 export const TLT_NAIRA_ENDPOINT = 'https://tlt.ng/api/v1/naira';
 
 const num = (v) => {
-  const n = Number(String(v ?? '').replace(/,/g, ''));
+  if (v == null || v === '') return NaN; // missing limit data stays missing
+  const n = Number(String(v).replace(/,/g, ''));
   return Number.isFinite(n) ? n : NaN;
 };
 
@@ -25,10 +30,10 @@ export function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-// Linear-interpolated percentile (p in 0..100). Used at p75 so the base
-// rate sits on the high side of reputable sell ads without trusting the
-// single highest (possibly manipulated/stale) ad.
-export function percentile(values, p = 75) {
+// Linear-interpolated percentile (p in 0..100). Used at p90 so the base
+// rate sits near the high side of reputable, amount-capable sell ads
+// without trusting the single highest (possibly manipulated/stale) ad.
+export function percentile(values, p = 90) {
   const sorted = [...values].sort((a, b) => a - b);
   if (!sorted.length) return NaN;
   if (sorted.length === 1) return sorted[0];
@@ -48,24 +53,50 @@ export function normaliseAd(ad = {}) {
     // Bybit returns completion as a percentage (e.g. 98.5); tolerate 0..1 too.
     completion: completionRaw <= 1 ? completionRaw * 100 : completionRaw,
     online: ad.isOnline !== false && ad.online !== false,
-    minAmount: num(ad.minAmount),
-    maxAmount: num(ad.maxAmount),
+    // Bybit field names vary across web/API payloads; parse every known
+    // spelling of the fiat order limits and remaining token quantity.
+    minAmount: num(ad.minAmount ?? ad.minSingleAmount ?? ad.minTradeAmount ?? ad.minLimit ?? ad.lowerLimit),
+    maxAmount: num(ad.maxAmount ?? ad.maxSingleAmount ?? ad.maxTradeAmount ?? ad.maxLimit ?? ad.upperLimit),
+    availableQuantity: num(ad.lastQuantity ?? ad.availableQuantity ?? ad.remainingQuantity ?? ad.surplusQuantity),
   };
 }
 
-// Filter to reputable merchants, drop price outliers, return the high-side
-// 75th percentile of inliers. The median is retained only as a diagnostic.
+// Can this vendor actually serve an order of `targetAmount` fiat?
+// Limits, when present, must bracket the amount, and any reported remaining
+// quantity must be worth at least the amount at the ad price. For NGN the
+// owner requires proof (requireLimits): unknown limits are excluded, so a
+// cheap vendor who cannot take a 5,000 order never sets the rate. For other
+// currencies the same check applies whenever limit data is present.
+export function supportsAmount(ad, targetAmount, { requireLimits = false } = {}) {
+  if (!(targetAmount > 0)) return true;
+  const hasMin = Number.isFinite(ad.minAmount);
+  const hasMax = Number.isFinite(ad.maxAmount);
+  if (requireLimits && !(hasMin && hasMax)) return false;
+  if (hasMin && ad.minAmount > targetAmount) return false;
+  if (hasMax && ad.maxAmount < targetAmount) return false;
+  if (Number.isFinite(ad.availableQuantity) && ad.availableQuantity * ad.price < targetAmount) return false;
+  return true;
+}
+
+// Filter to reputable, online, amount-capable merchants, drop price
+// outliers, return the high-side 90th percentile of inliers. The median is
+// retained only as a diagnostic.
 export function computeP2PRate(ads, {
   minOrders = 100,
   minCompletion = 90,
   outlierPct = 2,
   minAds = 5,
+  targetAmount = 5000,
+  requireAmountLimits = true,
+  percentileValue = 90,
 } = {}) {
-  const reputable = (ads || [])
-    .map(normaliseAd)
+  const normalised = (ads || []).map(normaliseAd);
+  const reputableAll = normalised
     .filter((a) => a.price > 0 && a.online && a.orders >= minOrders && a.completion >= minCompletion);
+  const reputable = reputableAll
+    .filter((a) => supportsAmount(a, targetAmount, { requireLimits: requireAmountLimits }));
   if (reputable.length < minAds) {
-    throw new Error(`Insufficient reputable P2P ads: ${reputable.length}/${minAds}`);
+    throw new Error(`Insufficient reputable amount-capable P2P ads for ${targetAmount}: ${reputable.length}/${minAds}`);
   }
   const firstMedian = median(reputable.map((a) => a.price));
   const inliers = reputable.filter(
@@ -76,12 +107,16 @@ export function computeP2PRate(ads, {
   }
   const inlierPrices = inliers.map((a) => a.price);
   return {
-    rate: +percentile(inlierPrices, 75).toFixed(4),
-    percentile: 75,
+    rate: +percentile(inlierPrices, percentileValue).toFixed(4),
+    percentile: percentileValue,
     medianRate: +median(inlierPrices).toFixed(4),
+    highestInlierRate: +Math.max(...inlierPrices).toFixed(4),
+    targetAmount,
     adsUsed: inliers.length,
     adsSeen: (ads || []).length,
-    adsReputable: reputable.length,
+    adsReputable: reputableAll.length,
+    adsAmountCapable: reputable.length,
+    adsExcludedByAmount: reputableAll.length - reputable.length,
   };
 }
 
@@ -105,6 +140,7 @@ export async function fetchBybitAds({
   currency = 'NGN',
   token = 'USDT',
   side = '1',
+  targetAmount = null,
   fetchImpl = fetch,
   endpoint = BYBIT_P2P_ENDPOINT,
   timeoutMs = 8000,
@@ -112,7 +148,7 @@ export async function fetchBybitAds({
   if (String(side) !== '1') throw new Error('Bybit pricing requires sell ads (side=1)');
   const body = {
     userId: '', tokenId: token, currencyId: currency, payment: [],
-    side, size: '50', page: '1', amount: '', authMaker: false, canTrade: false,
+    side, size: '50', page: '1', amount: targetAmount > 0 ? String(targetAmount) : '', authMaker: false, canTrade: false,
   };
   const json = await fetchJson(fetchImpl, endpoint, {
     method: 'POST',
@@ -125,8 +161,16 @@ export async function fetchBybitAds({
 }
 
 export async function fetchBybitRate({ currency = 'NGN', ...opts } = {}) {
-  const ads = await fetchBybitAds({ currency, ...opts });
-  return { ...computeP2PRate(ads, opts), source: 'bybit-p2p-sell-p75', side: 'sell', currency };
+  // Price from vendors who can serve the minimum order: NGN 5,000, or the
+  // equivalent configured minimum for any other currency. NGN requires
+  // explicit limit proof; other currencies enforce limits when present.
+  const targetAmount = opts.targetAmount ?? currencyByCode(currency)?.min ?? 5000;
+  const requireAmountLimits = opts.requireAmountLimits ?? (currency === 'NGN');
+  const ads = await fetchBybitAds({ currency, targetAmount, ...opts });
+  return {
+    ...computeP2PRate(ads, { ...opts, targetAmount, requireAmountLimits }),
+    source: 'bybit-p2p-sell-p90', side: 'sell', currency,
+  };
 }
 
 // TLT free tier: NGN P2P buy/sell/mid, no key. Parse defensively and use
@@ -280,7 +324,7 @@ export class RateProvider {
       pausedCurrencies: [...this.pausedCurrencies],
       cache: Object.fromEntries([...this.cache.entries()].map(([c, v]) => [c, {
         rate: v.rate, source: v.source, side: v.side || null,
-        percentile: v.percentile ?? null, medianRate: v.medianRate ?? null,
+        percentile: v.percentile ?? null, medianRate: v.medianRate ?? null, targetAmount: v.targetAmount ?? null, adsAmountCapable: v.adsAmountCapable ?? null, adsExcludedByAmount: v.adsExcludedByAmount ?? null,
         adsUsed: v.adsUsed || 0,
         ageSeconds: Math.round((this.now() - v.at) / 1000),
       }])),
