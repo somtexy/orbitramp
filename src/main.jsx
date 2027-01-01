@@ -63,7 +63,9 @@ function useReveal(dep){useEffect(()=>{const check=()=>document.querySelectorAll
 
 function App(){
  const[dark,setDark]=useState(()=>localStorage.getItem('orbitramp-theme')==='dark');
- const[page,setPage]=useState('home');const[menu,setMenu]=useState(false);
+ // Owner admin is reachable ONLY by direct route #/admin — it is never
+ // linked from public nav, mobile menu, or footer.
+ const[page,setPage]=useState(()=>location.hash==='#/admin'?'admin':'home');const[menu,setMenu]=useState(false);
  const[curCode,setCurCode]=useState('NGN');const cur=currencyByCode(curCode);
  const[amount,setAmount]=useState(cur.defaultAmount);const[asset,setAsset]=useState('USDT0');
  const[wallet,setWallet]=useState('');const[quote,setQuote]=useState(()=>localQuote(amount,cur,asset));
@@ -72,6 +74,9 @@ function App(){
  useReveal(page);
  useEffect(()=>{document.documentElement.dataset.theme=dark?'dark':'light';localStorage.setItem('orbitramp-theme',dark?'dark':'light')},[dark]);
  useEffect(()=>{window.scrollTo({top:0})},[page]);
+ useEffect(()=>{const onHash=()=>{if(location.hash==='#/admin'){setPage('admin');setMenu(false)}
+   else setPage(p=>p==='admin'?'home':p)};
+   addEventListener('hashchange',onHash);return()=>removeEventListener('hashchange',onHash)},[]);
 
  const refreshQuote=useCallback(async()=>{
    try{const r=await fetch(`${API}/api/quote`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({amount,currency:curCode,asset})});
@@ -83,15 +88,16 @@ function App(){
  useEffect(()=>{const t=setInterval(()=>setCount(c=>{if(c<=1){refreshQuote();return 15}return c-1}),1000);return()=>clearInterval(t)},[refreshQuote]);
 
  const pickCurrency=code=>{const c=currencyByCode(code);setCurCode(code);setAmount(c.defaultAmount);setCount(15)};
- const go=p=>{setPage(p);setMenu(false)};
+ const go=p=>{setPage(p);setMenu(false);
+   if(p!=='admin'&&location.hash==='#/admin')history.replaceState(null,'',location.pathname+location.search)};
  const startCheckout=()=>{if(amount<cur.min||amount>cur.max){setNotice(`Enter between ${cur.symbol}${fmt0(cur.min)} and ${cur.symbol}${fmt0(cur.max)} ${cur.code}.`);return}
    setNotice('');setOrder({id:'OR-'+Math.random().toString(36).slice(2,10).toUpperCase(),status:'payment_pending',amount,currency:curCode,country:cur.country,paymentMethod:cur.methodShort,asset,quote,wallet:wallet||null,txHash:null,createdAt:new Date().toISOString(),preview:quoteState==='preview'});go('checkout')};
- const nav=[['home','Buy'],['home','How it works'],['track','Track order'],['support','Support'],['admin','Admin']];
+ const nav=[['home','Buy'],['home','How it works'],['track','Track order'],['support','Support']];
 
  return <div className="app">
- <header className="site-header">
+ {page!=='admin'&&<header className="site-header">
    <button className="logo-btn" onClick={()=>go('home')} aria-label="OrbitRamp home"><Logo/></button>
-   <nav className="main-nav">{nav.slice(0,4).map(([p,label],i)=><button key={label} className={page===p&&i===0?'active':''} onClick={()=>{go(p);if(i===1)setTimeout(()=>document.getElementById('how')?.scrollIntoView({behavior:'smooth'}),60)}}>{label}</button>)}</nav>
+   <nav className="main-nav">{nav.map(([p,label],i)=><button key={label} className={page===p&&i===0?'active':''} onClick={()=>{go(p);if(i===1)setTimeout(()=>document.getElementById('how')?.scrollIntoView({behavior:'smooth'}),60)}}>{label}</button>)}</nav>
    <div className="header-actions">
      <label className="currency-select" aria-label="Country and currency"><span className="cc-chip">{cur.countryCode}</span>
        <select value={curCode} onChange={e=>pickCurrency(e.target.value)}>{CURRENCIES.map(c=><option key={c.code} value={c.code}>{c.country} · {c.code}</option>)}</select></label>
@@ -101,7 +107,7 @@ function App(){
    </div>
    {menu&&<nav className="mobile-nav">{nav.map(([p,label])=><button key={label} onClick={()=>go(p)}>{label}</button>)}
      <label className="currency-select wide"><span className="cc-chip">{cur.countryCode}</span><select value={curCode} onChange={e=>pickCurrency(e.target.value)}>{CURRENCIES.map(c=><option key={c.code} value={c.code}>{c.country} · {c.code} · {c.methods}</option>)}</select></label></nav>}
- </header>
+ </header>}
 
  {page==='home'&&<Home cur={cur} amount={amount} setAmount={setAmount} asset={asset} setAsset={setAsset} wallet={wallet} setWallet={setWallet}
    quote={quote} quoteState={quoteState} count={count} pickCurrency={pickCurrency} startCheckout={startCheckout} notice={notice} go={go}/>}
@@ -111,7 +117,7 @@ function App(){
  {page==='receipt'&&order&&<ReceiptScreen order={order} go={go}/>}
  {page==='track'&&<TrackScreen order={order} go={go}/>}
  {page==='support'&&<SupportScreen order={order} go={go}/>}
- {page==='admin'&&<AdminScreen order={order} cur={cur}/>}
+ {page==='admin'&&<AdminScreen go={go}/>}
  </div>
 }
 
@@ -223,7 +229,7 @@ function Home(props){const{cur,quote,asset,pickCurrency,go}=props;
            </button>)}
          </div>
        </div>
-       <p className="coverage-note">Currencies without a live admin rate stay paused for orders until pricing is set — never sold at an invented rate.</p>
+       <p className="coverage-note">Currencies without a live rate stay paused for orders until pricing is set — never sold at an invented rate.</p>
      </div>
      <div className="coverage-map reveal"><AfricaMap/>
        <span className="map-card mc1"><b>{cur.symbol}{fmt0(props.amount)} → {fmt(quote.receive)} {asset}</b><small>{cur.city}, {cur.country}</small></span>
@@ -238,7 +244,7 @@ function Home(props){const{cur,quote,asset,pickCurrency,go}=props;
      <div className="reveal"><span className="eyebrow">RATES &amp; FEES</span><h2>Clear rates. No surprises.</h2>
        <p>The rate you see is the rate you get. Fees are shown upfront — before you pay.</p>
        <ul className="check-list">
-         <li><Icon.check size={15}/> {cur.code} rate from {cur.code==='NGN'?'Bybit P2P market, admin-guarded':'admin-set local rate'}</li>
+         <li><Icon.check size={15}/> {cur.code} rate from {cur.code==='NGN'?'Bybit P2P market, guardrail-checked':'set local rate'}</li>
          <li><Icon.check size={15}/> Transparent platform fee, shown in {cur.code}</li>
          <li><Icon.check size={15}/> Network fee always free on Stellar</li>
          <li><Icon.check size={15}/> No hidden spreads or markups</li>
@@ -406,41 +412,89 @@ function SupportScreen({order,go}){const[open,setOpen]=useState(0);const[msg,set
     <button onClick={()=>setOpen(open===i?-1:i)}>{q}<span>{open===i?'−':'+'}</span></button>{open===i&&<p>{a}</p>}</div>)}</div>
  </ScreenShell>}
 
-function AdminScreen({order,cur}){const[key,setKey]=useState('');const[data,setData]=useState(null);const[error,setError]=useState('');
+function AdminScreen({go}){const[key,setKey]=useState('');const[code,setCode]=useState('');const[token,setToken]=useState('');const[expiresAt,setExpiresAt]=useState('');const[data,setData]=useState(null);const[error,setError]=useState('');const[verifying,setVerifying]=useState(false);
  const[rates,setRates]=useState(()=>Object.fromEntries(CURRENCIES.map(c=>[c.code,''])));const[paused,setPaused]=useState(false);
- const load=async()=>{try{const r=await fetch(`${API}/api/admin/overview`,{headers:{'X-Admin-Key':key}});const j=await r.json();if(!r.ok)throw new Error(j.error||'unauthorized');setData(j);setPaused(j.paused);setError('')}catch(e){setError(e.message)}};
- const saveRates=async()=>{const body=Object.fromEntries(Object.entries(rates).filter(([,v])=>+v>0).map(([k,v])=>[k,+v]));
+ // The dashboard exists only after the backend verifies the owner key
+ // (GET /api/admin/overview is key-guarded server-side). Until then this
+ // component renders ONLY the locked owner-login screen below: no
+ // dashboard, liquidity, orders, rates, or pause controls in the DOM.
+ const authHeaders=t=>({Authorization:`Bearer ${t||token}`});
+ const load=async t=>{const r=await fetch(`${API}/api/admin/overview`,{headers:authHeaders(t)});
+   const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error('unauthorized');
+   setData(j);setPaused(j.paused);return j};
+ // Key + Google Authenticator code are verified by the backend; it returns
+ // a short-lived session token kept only in memory (never localStorage).
+ const verify=async e=>{e?.preventDefault();if(!key||code.length!==6||verifying)return;setVerifying(true);setError('');
+   try{const r=await fetch(`${API}/api/admin/login`,{method:'POST',headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({key,code})});
+     const j=await r.json().catch(()=>({}));
+     if(!r.ok)throw new Error(j.error||'Invalid owner key or authenticator code.');
+     setToken(j.token);setExpiresAt(j.expiresAt);setKey('');setCode('');
+     await load(j.token)}
+   catch(err){setData(null);setToken('');setError(err.message==='unauthorized'
+     ?'Session could not be verified. Nothing was unlocked.':err.message)}
+   finally{setVerifying(false)}};
+ const lock=()=>{setData(null);setToken('');setExpiresAt('');setKey('');setCode('');setError('');setRates(Object.fromEntries(CURRENCIES.map(c=>[c.code,''])))};
+ useEffect(()=>{if(!expiresAt)return;const ms=new Date(expiresAt)-Date.now();
+   if(ms<=0){lock();return}const t=setTimeout(lock,ms);return()=>clearTimeout(t)},[expiresAt]); // eslint-disable-line
+ const guard=async fn=>{if(!data)return;try{await fn()}catch(e){
+   if(e.message==='unauthorized'){lock();setError('Session no longer authorized. Enter the owner key again.')}
+   else setError(e.message)}};
+ const saveRates=()=>guard(async()=>{const body=Object.fromEntries(Object.entries(rates).filter(([,v])=>+v>0).map(([k,v])=>[k,+v]));
    if(!Object.keys(body).length){setError('Enter at least one rate.');return}
-   try{const r=await fetch(`${API}/api/admin/rates`,{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Key':key},body:JSON.stringify({rates:body})});const j=await r.json();if(!r.ok)throw new Error(j.error);setError('Rates saved.');load()}catch(e){setError(e.message)}};
- const togglePause=async()=>{try{const r=await fetch(`${API}/api/admin/pause`,{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Key':key},body:JSON.stringify({paused:!paused})});const j=await r.json();if(!r.ok)throw new Error(j.error);setPaused(j.paused)}catch(e){setError(e.message)}};
- const orders=data?.orders||(order?[order]:[]);
+   const r=await fetch(`${API}/api/admin/rates`,{method:'POST',headers:{'Content-Type':'application/json',...authHeaders()},body:JSON.stringify({rates:body})});
+   const j=await r.json().catch(()=>({}));if(r.status===401)throw new Error('unauthorized');if(!r.ok)throw new Error(j.error||'save failed');
+   setError('Rates saved.');await load()});
+ const togglePause=()=>guard(async()=>{const r=await fetch(`${API}/api/admin/pause`,{method:'POST',headers:{'Content-Type':'application/json',...authHeaders()},body:JSON.stringify({paused:!paused})});
+   const j=await r.json().catch(()=>({}));if(r.status===401)throw new Error('unauthorized');if(!r.ok)throw new Error(j.error||'pause failed');setPaused(j.paused)});
+ if(!data)return <main className="admin-lock-wrap">
+  <form className="admin-lock reveal in" onSubmit={verify}>
+   <Logo/>
+   <span className="admin-lock-icon"><Icon.lock size={28}/></span>
+   <h2>Owner access</h2>
+   <p>This area is private. Enter the owner key and your Google Authenticator code.</p>
+   <label className="field-label" htmlFor="owner-key">Owner key</label>
+   <input id="owner-key" type="password" autoComplete="current-password" value={key}
+     onChange={e=>setKey(e.target.value)} placeholder="Owner key"/>
+   <label className="field-label" htmlFor="owner-code">Authenticator code</label>
+   <input id="owner-code" className="code-input" type="text" inputMode="numeric" autoComplete="one-time-code"
+     pattern="[0-9]{6}" maxLength={6} value={code}
+     onChange={e=>setCode(e.target.value.replace(/\D/g,'').slice(0,6))} placeholder="6-digit code"/>
+   {error&&<p className="notice" role="alert">{error}</p>}
+   <button className="btn btn-grad btn-block" type="submit" disabled={!key||code.length!==6||verifying}>
+     {verifying?'Verifying with backend…':'Unlock'}</button>
+   <small>Both are checked by the backend. Your session expires automatically and is kept only in memory. Never share your key or codes.</small>
+   <button type="button" className="admin-back" onClick={()=>go('home')}><Icon.back size={14}/> Back to OrbitRamp</button>
+  </form></main>;
+ const orders=data.orders||[];
  return <main className="admin-wrap"><div className="admin-shell reveal in">
   <aside className="admin-side"><Logo/>
     <nav><span className="on"><Icon.grid size={16}/> Dashboard</span><span><Icon.list size={16}/> Orders</span>
     <span><Icon.drop size={16}/> Liquidity</span><span><Icon.wallet size={16}/> Wallets</span>
     <span><Icon.chart size={16}/> Rates</span><span><Icon.gear size={16}/> Settings</span></nav>
     <div className="admin-status"><b><span className={`live-dot ${paused?'preview':'live'}`}/>{paused?'Paused':'System status'}</b>
-      <small>{data?'Connected to backend':'Enter admin key to load live data'}</small></div></aside>
+      <small>Connected to backend · owner session{expiresAt?` · expires ${new Date(expiresAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}`:''}</small></div></aside>
   <section className="admin-main">
     <div className="admin-head"><div><h2>Admin Dashboard</h2><p>Liquidity &amp; order operations</p></div>
       <span className="live-dot live">Live</span></div>
-    <div className="admin-key"><input type="password" value={key} onChange={e=>setKey(e.target.value)} placeholder="Admin API key (server-side only)"/>
-      <button className="btn btn-grad btn-sm" onClick={load}>Load</button>
-      <button className="btn btn-ghost btn-sm" onClick={togglePause}>{paused?'Resume orders':'Pause orders'}</button></div>
+    <div className="admin-key">
+      <button className="btn btn-grad btn-sm" onClick={()=>guard(load)}>Refresh</button>
+      <button className="btn btn-ghost btn-sm" onClick={togglePause}>{paused?'Resume orders':'Pause orders'}</button>
+      <button className="btn btn-ghost btn-sm" onClick={lock}><Icon.lock size={14}/> Lock</button></div>
     {error&&<p className="notice">{error}</p>}
     <div className="admin-cards">
-      <article><small>Orders (loaded)</small><b>{data?orders.length:'—'}</b><span>From backend overview</span></article>
+      <article><small>Orders (loaded)</small><b>{orders.length}</b><span>From backend overview</span></article>
       <article><small>Currencies</small><b>{CURRENCIES.length}</b><span>{CURRENCIES.map(c=>c.code).join(' · ')}</span></article>
-      <article><small>Paused currencies</small><b>{data?data.rateStatus.pausedCurrencies.length:'—'}</b><span>{data?.rateStatus.pausedCurrencies.join(', ')||'None reported'}</span></article>
+      <article><small>Paused currencies</small><b>{data.rateStatus.pausedCurrencies.length}</b><span>{data.rateStatus.pausedCurrencies.join(', ')||'None reported'}</span></article>
       <article><small>Liquidity</small><b>Hot wallet</b><span>Read from Horizon in production — never shown invented</span></article>
     </div>
     <h3>Admin rate per currency <small>(local currency per 1 USD — final guardrail)</small></h3>
-    <div className="admin-rates">{CURRENCIES.map(c=><label key={c.code}><span><span className="cc-chip">{c.countryCode}</span> {c.code} · {c.country}<small>{c.methods}{data?.rates?.[c.code]?` · current ${data.rates[c.code]}`:' · not set = paused'}</small></span>
-      <input type="number" inputMode="decimal" value={rates[c.code]} onChange={e=>setRates({...rates,[c.code]:e.target.value})} placeholder={data?.rates?.[c.code]||'Set rate'}/></label>)}</div>
+    <div className="admin-rates">{CURRENCIES.map(c=><label key={c.code}><span><span className="cc-chip">{c.countryCode}</span> {c.code} · {c.country}<small>{c.methods}{data.rates?.[c.code]?` · current ${data.rates[c.code]}`:' · not set = paused'}</small></span>
+      <input type="number" inputMode="decimal" value={rates[c.code]} onChange={e=>setRates({...rates,[c.code]:e.target.value})} placeholder={data.rates?.[c.code]||'Set rate'}/></label>)}</div>
     <button className="btn btn-grad" onClick={saveRates}>Save rates</button>
     <h3>Recent orders</h3>
     {orders.length?<div className="admin-orders">{orders.slice(-8).reverse().map(o=><div key={o.id}><span>{o.id}</span><span>{o.currency} → {o.asset}</span><span>{fmt(o.amount)} {o.currency}</span><em>{o.status.replaceAll('_',' ')}</em></div>)}</div>
-      :<p className="muted">No orders loaded yet. Orders appear here from the backend — no sample data.</p>}
+      :<p className="muted">No orders yet. Orders appear here from the backend — no sample data.</p>}
   </section>
  </div></main>}
 
