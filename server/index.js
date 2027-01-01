@@ -13,13 +13,15 @@ let paused=process.env.PAUSED==='true';
 let rates={};
 for(const code of CURRENCY_CODES){const v=+process.env[`RATE_USD_${code}`];if(v>0)rates[code]=v}
 if(!rates.NGN)rates.NGN=1500; if(!rates.GHS)rates.GHS=15; if(!rates.KES)rates.KES=129;
-let spreadBps=+process.env.SPREAD_BPS||170;
+let spreadBps=process.env.SPREAD_BPS==null?200:+process.env.SPREAD_BPS;if(!(spreadBps>=0&&spreadBps<=1000))spreadBps=200; // default +2% on every currency
 const log=(type,data)=>audit.push({id:crypto.randomUUID(),type,data,at:new Date().toISOString()});
-// NGN: Bybit P2P filtered median -> TLT backup -> cache -> pause+alert.
-// Other currencies: admin rate only, paused when unset. Admin rate is the
-// final guardrail band for market rates (see server/rates.js).
+// NGN: Bybit P2P reputable SELL ads, outlier-filtered, 75th percentile
+// (high side, not lowest/median) -> TLT high-side backup -> cache ->
+// pause+alert. Other currencies: admin base rate only, paused when unset.
+// Admin rate is the guardrail band for the market BASE rate; quote() then
+// adds spreadBps (default 200 = +2%) in every currency (see server/rates.js).
 const rateProvider=new RateProvider({adminRates:rates,maxDeviationPct:+process.env.RATE_MAX_DEVIATION_PCT||3,cacheTtlMs:(+process.env.RATE_CACHE_SECONDS||60)*1000,onAlert:(a)=>log(a.type,a.data)});
-const liveRate=async(currency)=>{const r=await rateProvider.getRate(currency);rates[currency]=r.rate;return r};
+const liveRate=async(currency)=>rateProvider.getRate(currency); // never overwrite admin guardrail rates with market rates
 const dailyTotalFor=(currency)=>[...orders.values()].filter(o=>o.currency===currency&&o.createdAt.slice(0,10)===new Date().toISOString().slice(0,10)&&!['expired','refunded'].includes(o.status)).reduce((s,o)=>s+o.amount,0);
 
 app.use((req,res,next)=>{ // CORS for the separately-hosted static frontend
@@ -94,7 +96,7 @@ app.post('/api/support',(req,res)=>{const{id,message}=req.body||{};log('support'
 app.get('/api/admin/overview',admin,(req,res)=>res.json({paused,rates,spreadBps,currencies:CURRENCIES.map(c=>({code:c.code,country:c.country,methods:c.methods,adminRate:rates[c.code]||null,min:c.min,max:c.max})),rateStatus:rateProvider.status(),orders:[...orders.values()],refunds,audit:audit.slice(-100),liquidity:{note:'Read hot wallet balance from Horizon; cold reserve offline.'}}));
 app.post('/api/admin/rates',admin,(req,res)=>{const incoming=req.body.rates||{};for(const[code,value]of Object.entries(incoming)){if(!currencyByCode(code))return badCurrency(res,code);if(!(Number(value)>0))return res.status(400).json({error:`Rate for ${code} must be positive`})}
   rates={...rates,...Object.fromEntries(Object.entries(incoming).map(([k,v])=>[k,Number(v)]))};rateProvider.setAdminRates(incoming);
-  if(req.body.spreadBps!=null)spreadBps=+req.body.spreadBps;log('admin.rates',{rates,spreadBps});res.json({rates,spreadBps,rateStatus:rateProvider.status()})});
+  if(req.body.spreadBps!=null){const nextSpread=+req.body.spreadBps;if(!(nextSpread>=0&&nextSpread<=1000))return res.status(400).json({error:'spreadBps must be between 0 and 1000'});spreadBps=nextSpread}log('admin.rates',{rates,spreadBps});res.json({rates,spreadBps,rateStatus:rateProvider.status()})});
 app.post('/api/admin/pause',admin,(req,res)=>{paused=!!req.body.paused;log('admin.pause',{paused});res.json({paused})});
 app.post('/api/admin/refunds',admin,(req,res)=>{const o=orders.get(req.body.orderId);if(!o)return res.status(404).json({error:'not found'});transition(o,'refund_queued');refunds.push({orderId:o.id,reason:req.body.reason,at:new Date().toISOString()});res.json({ok:true,refunds})});
 // Treasury sending is intentionally not auto-enabled in this scaffold.

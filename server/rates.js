@@ -1,7 +1,10 @@
 // OrbitRamp local-rate provider.
 //
-// Priority: Bybit P2P public ads (keyless, best-effort/undocumented) ->
+// Priority: Bybit P2P public SELL ads (keyless, best-effort/undocumented) ->
 // TLT free API backup (NGN only) -> last good cache -> pause + alert.
+// Pricing is deliberately high-side: reputable sell ads are outlier-filtered
+// and priced at the 75th percentile of inliers (never the lowest ad and not
+// the median); the quote layer then adds the configured spread (default 2%).
 // The admin rate is the final guardrail: a market rate that deviates from
 // the admin rate by more than the configured band is never used for quotes;
 // the admin rate is used instead and an alert is raised. No secrets here:
@@ -22,6 +25,20 @@ export function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
+// Linear-interpolated percentile (p in 0..100). Used at p75 so the base
+// rate sits on the high side of reputable sell ads without trusting the
+// single highest (possibly manipulated/stale) ad.
+export function percentile(values, p = 75) {
+  const sorted = [...values].sort((a, b) => a - b);
+  if (!sorted.length) return NaN;
+  if (sorted.length === 1) return sorted[0];
+  const rank = Math.min(100, Math.max(0, p)) / 100 * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
+}
+
 // Normalise one Bybit ad across the field-name variants the web UI returns.
 export function normaliseAd(ad = {}) {
   const completionRaw = num(ad.recentExecuteRate ?? ad.finishRate ?? ad.completionRate);
@@ -36,7 +53,8 @@ export function normaliseAd(ad = {}) {
   };
 }
 
-// Filter to reputable merchants, drop price outliers, return the median.
+// Filter to reputable merchants, drop price outliers, return the high-side
+// 75th percentile of inliers. The median is retained only as a diagnostic.
 export function computeP2PRate(ads, {
   minOrders = 100,
   minCompletion = 90,
@@ -56,8 +74,11 @@ export function computeP2PRate(ads, {
   if (inliers.length < minAds) {
     throw new Error(`Insufficient inlier P2P ads after outlier removal: ${inliers.length}/${minAds}`);
   }
+  const inlierPrices = inliers.map((a) => a.price);
   return {
-    rate: +median(inliers.map((a) => a.price)).toFixed(4),
+    rate: +percentile(inlierPrices, 75).toFixed(4),
+    percentile: 75,
+    medianRate: +median(inlierPrices).toFixed(4),
     adsUsed: inliers.length,
     adsSeen: (ads || []).length,
     adsReputable: reputable.length,
@@ -79,6 +100,7 @@ async function fetchJson(fetchImpl, url, options, timeoutMs) {
 // Keyless public ads behind Bybit's own P2P web UI. Undocumented and
 // best-effort: it can break or block, so callers must have a backup.
 // side "1" = sell ads (merchants selling USDT), i.e. what a buyer pays.
+// Buy ads (side "0") are the low side and must never price OrbitRamp.
 export async function fetchBybitAds({
   currency = 'NGN',
   token = 'USDT',
@@ -87,6 +109,7 @@ export async function fetchBybitAds({
   endpoint = BYBIT_P2P_ENDPOINT,
   timeoutMs = 8000,
 } = {}) {
+  if (String(side) !== '1') throw new Error('Bybit pricing requires sell ads (side=1)');
   const body = {
     userId: '', tokenId: token, currencyId: currency, payment: [],
     side, size: '50', page: '1', amount: '', authMaker: false, canTrade: false,
@@ -103,10 +126,12 @@ export async function fetchBybitAds({
 
 export async function fetchBybitRate({ currency = 'NGN', ...opts } = {}) {
   const ads = await fetchBybitAds({ currency, ...opts });
-  return { ...computeP2PRate(ads, opts), source: 'bybit-p2p', currency };
+  return { ...computeP2PRate(ads, opts), source: 'bybit-p2p-sell-p75', side: 'sell', currency };
 }
 
-// TLT free tier: NGN P2P buy/sell/mid, no key. Parse defensively.
+// TLT free tier: NGN P2P buy/sell/mid, no key. Parse defensively and use
+// the high side (max of buy/sell) to match the Bybit sell-side policy;
+// mid is only a fallback when neither side is present.
 export async function fetchTltRate({
   fetchImpl = fetch,
   endpoint = TLT_NAIRA_ENDPOINT,
@@ -117,9 +142,14 @@ export async function fetchTltRate({
   const buy = num(d.buy ?? d.buy_rate ?? d.usdt_ngn_buy);
   const sell = num(d.sell ?? d.sell_rate ?? d.usdt_ngn_sell);
   const mid = num(d.mid ?? d.rate ?? d.usdt_ngn ?? d.p2p_rate);
-  const rate = mid > 0 ? mid : (buy > 0 && sell > 0 ? (buy + sell) / 2 : buy > 0 ? buy : sell);
+  const sides = [buy, sell].filter((v) => v > 0);
+  const rate = sides.length ? Math.max(...sides) : mid;
   if (!(rate > 0)) throw new Error('TLT returned no usable NGN rate');
-  return { rate: +rate.toFixed(4), source: 'tlt', currency: 'NGN', adsUsed: 0 };
+  return {
+    rate: +rate.toFixed(4), source: 'tlt-high-side', side: 'high',
+    buyRate: buy > 0 ? buy : null, sellRate: sell > 0 ? sell : null,
+    currency: 'NGN', adsUsed: 0,
+  };
 }
 
 export class RateUnavailableError extends Error {
@@ -159,7 +189,13 @@ export class RateProvider {
   setAdminRates(rates = {}) {
     for (const [currency, value] of Object.entries(rates)) {
       const rate = num(value);
-      if (rate > 0) this.adminRates[currency] = rate;
+      if (rate > 0) {
+        this.adminRates[currency] = rate;
+        // Admin changes take effect immediately; never serve a cached
+        // pre-change rate for that currency.
+        this.cache.delete(currency);
+        this.pausedCurrencies.delete(currency);
+      }
     }
     return { ...this.adminRates };
   }
@@ -243,7 +279,9 @@ export class RateProvider {
       maxDeviationPct: this.maxDeviationPct,
       pausedCurrencies: [...this.pausedCurrencies],
       cache: Object.fromEntries([...this.cache.entries()].map(([c, v]) => [c, {
-        rate: v.rate, source: v.source, adsUsed: v.adsUsed || 0,
+        rate: v.rate, source: v.source, side: v.side || null,
+        percentile: v.percentile ?? null, medianRate: v.medianRate ?? null,
+        adsUsed: v.adsUsed || 0,
         ageSeconds: Math.round((this.now() - v.at) / 1000),
       }])),
       alerts: this.alerts.slice(-20),
