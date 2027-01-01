@@ -11,8 +11,8 @@ const API=(import.meta.env.VITE_API_BASE_URL||'https://orbitramp-backend.onrende
 const fmt=(n,d=2)=>Number(n||0).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
 const fmt0=n=>Number(n||0).toLocaleString(undefined,{maximumFractionDigits:0});
 function feeFor(amount,cur){const pct=(amount/cur.previewRate)<=35?.015:(amount/cur.previewRate)<=350?.01:.007;return Math.max(cur.minFee,Math.round(amount*pct))}
-function localQuote(amount,cur,asset){const fee=feeFor(amount,cur),baseRate=cur.previewRate,sellingRate=baseRate*1.017,cryptoUsd=asset==='XLM'?.11:1;
- return{amount,currency:cur.code,asset,fee,baseRate,sellingRate,receive:(amount-fee)/sellingRate/cryptoUsd,rateSource:'preview',expiresAt:new Date(Date.now()+60000).toISOString()}}
+function localQuote(amount,cur,asset){const fee=feeFor(amount,cur),baseRate=cur.previewRate,sellingRate=baseRate*1.02,cryptoUsd=asset==='XLM'?.11:1;
+ return{amount,currency:cur.code,asset,fee,baseRate,sellingRate,spreadBps:200,receive:(amount-fee)/sellingRate/cryptoUsd,rateSource:'preview',expiresAt:new Date(Date.now()+60000).toISOString()}}
 
 const I=({d,size=18})=><svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={d}/></svg>;
 const Icon={
@@ -247,7 +247,7 @@ function Home(props){const{cur,quote,asset,pickCurrency,go}=props;
          <li><Icon.check size={15}/> {cur.code} rate from {cur.code==='NGN'?'Bybit P2P market, guardrail-checked':'set local rate'}</li>
          <li><Icon.check size={15}/> Transparent platform fee, shown in {cur.code}</li>
          <li><Icon.check size={15}/> Network fee always free on Stellar</li>
-         <li><Icon.check size={15}/> No hidden spreads or markups</li>
+         <li><Icon.check size={15}/> Final exchange rate shown before you pay</li>
        </ul></div>
      <div className="rates-table reveal">
        <div className="rates-head"><span>If you pay</span><span>You receive</span><span>Rate</span><span>Fee</span><span className="live-dot live">Quote</span></div>
