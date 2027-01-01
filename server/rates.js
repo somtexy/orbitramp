@@ -193,15 +193,21 @@ export class RateProvider {
   }
 
   async fetchMarketRate(currency) {
+    // Bybit P2P + TLT are NGN sources. Every other Flutterwave currency is
+    // priced from the admin-set guardrail rate only; with no admin rate the
+    // currency pauses instead of quoting an invented rate.
+    if (currency !== 'NGN') {
+      const adminRate = num(this.adminRates[currency]);
+      if (adminRate > 0) return { rate: adminRate, source: 'admin', currency, adsUsed: 0 };
+      throw new Error(`No admin rate set for ${currency}`);
+    }
     const errors = [];
     try {
       return await this.bybitFetcher(currency);
     } catch (e) { errors.push(`bybit: ${e.message}`); }
-    if (currency === 'NGN') {
-      try {
-        return await this.tltFetcher();
-      } catch (e) { errors.push(`tlt: ${e.message}`); }
-    }
+    try {
+      return await this.tltFetcher();
+    } catch (e) { errors.push(`tlt: ${e.message}`); }
     throw new Error(errors.join('; ') || 'no rate source');
   }
 
